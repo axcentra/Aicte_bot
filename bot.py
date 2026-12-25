@@ -13,16 +13,31 @@ MEETING_URL = "https://beeskilled.in/"
 DOCUMENTS_REQ = "NA"
 INTERVIEW_REMARKS = """Dear Student,
 
-Congratulations! you have been successfully shortlisted for the Beeskilled Internship Program.
+Congratulations! You have been shortlisted for the BeeSkilled Internship Program through our assessment-based selection process.
 
-Next Steps to Confirm Your Spot:
+IMPORTANT: PLEASE READ THE FOLLOWING INSTRUCTIONS CAREFULLY.
 
-Visit our official website: www.beeskilled.in
-Explore the courses and select your interested Domain.
+There is NO INTERVIEW PROCESS for this internship. Your shortlisting is based on the assessment conducted through the website. Therefore, you do not need to wait for any interview link or interview call.
 
-Click on "Apply Now" and choose your preferred internship pathway to secure your seat.
+How to Proceed:
 
-Please complete your application process as soon as possible so we can generate your onboarding credentials."""
+Visit our official website: https://beeskilled.in
+Select your interested internship domain.
+Click on Apply Now.
+Choose your preferred internship pathway.
+Follow the on-screen instructions to complete the application and joining process.
+
+Important Clarifications:
+
+No interview will be conducted.
+No interview link will be shared.
+You can directly proceed through the website.
+Complete the process to proceed with your internship onboarding.
+
+Please follow the above instructions carefully.
+
+Best Regards,
+Team BeeSkilled"""
 
 
 def get_tomorrow_date():
