@@ -1,14 +1,14 @@
+import io
 import os
 import re
 import json
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+import numpy as np
 from PIL import Image
-
-if not hasattr(Image, "ANTIALIAS"):
-    Image.ANTIALIAS = Image.Resampling.LANCZOS
-
-import ddddocr
+import pytesseract
+from rapidocr_onnxruntime import RapidOCR
 from playwright.sync_api import sync_playwright
 
 RAW_SECRET = (os.environ.get("AICTE_COOKIES") or os.environ.get("AICTE_TOKEN") or "").strip()
@@ -45,17 +45,14 @@ Please follow the above instructions carefully.
 Best Regards,
 Team BeeSkilled"""
 
-_OCR_BETA = None
-_OCR_STD = None
+_RAPID_OCR = None
 
 
-def get_ocr_engines():
-    global _OCR_BETA, _OCR_STD
-    if _OCR_BETA is None:
-        _OCR_BETA = ddddocr.DdddOcr(show_ad=False, beta=True)
-    if _OCR_STD is None:
-        _OCR_STD = ddddocr.DdddOcr(show_ad=False)
-    return _OCR_BETA, _OCR_STD
+def get_rapid_ocr():
+    global _RAPID_OCR
+    if _RAPID_OCR is None:
+        _RAPID_OCR = RapidOCR()
+    return _RAPID_OCR
 
 
 def get_tomorrow_date():
@@ -187,29 +184,129 @@ def tag_captcha_elements(page):
     }""")
 
 
-def read_captcha_code(page, attempt):
+def pad_white(pil_img, pad=28):
+    w, h = pil_img.size
+    canvas = Image.new("RGB", (w + pad * 2, h + pad * 2), (255, 255, 255))
+    canvas.paste(pil_img, (pad, pad))
+    return canvas
+
+
+def pil_to_bgr(pil_img):
+    return np.ascontiguousarray(np.array(pil_img.convert("RGB"))[:, :, ::-1])
+
+
+def parse_rapidocr(res):
+    if not res:
+        return "", 0.0
+    texts = []
+    scores = []
+    for item in res:
+        if isinstance(item, (list, tuple)):
+            if len(item) == 2 and isinstance(item[0], str):
+                texts.append(item[0])
+                try:
+                    scores.append(float(item[1]))
+                except Exception:
+                    pass
+            elif len(item) >= 3 and isinstance(item[1], str):
+                texts.append(item[1])
+                try:
+                    scores.append(float(item[2]))
+                except Exception:
+                    pass
+    code = re.sub(r"[^A-Za-z0-9]", "", "".join(texts))
+    score = sum(scores) / len(scores) if scores else 0.0
+    return code, score
+
+
+def solve_captcha_image(img_bytes):
+    orig = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    w, h = orig.size
+    up_orig = orig.resize((w * 3, h * 3), Image.Resampling.BICUBIC)
+    pad_orig = pad_white(up_orig, 28)
+
+    arr = np.array(up_orig, dtype=np.int16)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    gray = 0.299 * r + 0.587 * g + 0.114 * b
+
+    clean_mask = (gray < 95) | ((gray < 135) & ((b - r) < 40))
+    dark_mask = gray < 95
+
+    clean_pil = Image.fromarray(np.where(clean_mask[:, :, None], 0, 255).astype(np.uint8))
+    dark_pil = Image.fromarray(np.where(dark_mask[:, :, None], 0, 255).astype(np.uint8))
+    pad_clean = pad_white(clean_pil, 28)
+    pad_dark = pad_white(dark_pil, 28)
+
+    ocr = get_rapid_ocr()
+    candidates = []
+
+    for label, img_in, use_det in [
+        ("rapid-clean-rec", clean_pil, False),
+        ("rapid-orig-rec", up_orig, False),
+        ("rapid-clean-det", pad_clean, True),
+        ("rapid-orig-det", pad_orig, True),
+    ]:
+        try:
+            res, _ = ocr(pil_to_bgr(img_in), use_det=use_det, use_cls=False, use_rec=True)
+            code, score = parse_rapidocr(res)
+            if code:
+                candidates.append((code, score, label))
+        except Exception:
+            pass
+
+    tess_wl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    for label, img_in, psm in [
+        ("tess-clean", pad_clean, 7),
+        ("tess-dark", pad_dark, 8),
+    ]:
+        try:
+            raw = pytesseract.image_to_string(
+                img_in,
+                config=f"--oem 3 --psm {psm} -c tessedit_char_whitelist={tess_wl}"
+            )
+            code = re.sub(r"[^A-Za-z0-9]", "", raw or "")
+            if code:
+                candidates.append((code, 0.72, label))
+        except Exception:
+            pass
+
+    if not candidates:
+        return "", "ocr-empty", []
+
+    exact6 = [c for c in candidates if len(c[0]) == 6]
+    pool = exact6 if exact6 else [c for c in candidates if 5 <= len(c[0]) <= 7]
+    if not pool:
+        pool = candidates
+
+    counts = Counter(c[0] for c in pool)
+    best_code, best_votes = counts.most_common(1)[0]
+    if best_votes >= 2:
+        src = "+".join(c[2] for c in pool if c[0] == best_code)
+        return best_code, f"vote({best_votes}):{src}", candidates
+
+    best = max(pool, key=lambda c: c[1])
+    return best[0], f"{best[2]}({best[1]:.2f})", candidates
+
+
+def read_captcha_code(page):
     hooked = page.evaluate("() => (window.__captcha_items || []).map(x => x.c).join('')")
     hooked = re.sub(r"[^A-Za-z0-9]", "", hooked)
-    if 4 <= len(hooked) <= 8:
-        return (hooked[-6:] if len(hooked) > 6 else hooked), "canvas-hook"
+    if 5 <= len(hooked) <= 7:
+        return (hooked[-6:] if len(hooked) > 6 else hooked), "canvas-hook", []
 
     info = tag_captcha_elements(page)
     svg_text = re.sub(r"[^A-Za-z0-9]", "", info.get("svgText", ""))
-    if 4 <= len(svg_text) <= 8:
-        return svg_text, "svg-text"
+    if 5 <= len(svg_text) <= 7:
+        return svg_text, "svg-text", []
 
     if info.get("found"):
         try:
             img_bytes = page.locator("[data-bot-captcha='1']").first.screenshot()
-            ocr_beta, ocr_std = get_ocr_engines()
-            engine_name = "ocr-beta" if attempt % 2 == 1 else "ocr-std"
-            raw = ocr_beta.classification(img_bytes) if attempt % 2 == 1 else ocr_std.classification(img_bytes)
-            code = re.sub(r"[^A-Za-z0-9]", "", raw or "")
-            return code, f"{engine_name}:{info.get('tag')}"
+            return solve_captcha_image(img_bytes)
         except Exception as err:
             print(f"OCR read error: {err}", flush=True)
 
-    return "", "none"
+    return "", "none", []
 
 
 def refresh_captcha(page):
@@ -218,14 +315,14 @@ def refresh_captcha(page):
         refresh_btn = page.locator("[data-bot-captcha-refresh='1']").first
         if refresh_btn.count() > 0 and refresh_btn.is_visible():
             refresh_btn.click(timeout=3000)
-            time.sleep(2)
+            time.sleep(1.8)
             return
     except Exception:
         pass
     try:
         captcha_section = page.locator("text=SECURITY CHECK").locator("..").locator("..")
         captcha_section.locator("button").first.click(timeout=3000)
-        time.sleep(2)
+        time.sleep(1.8)
     except Exception:
         page.reload(timeout=60000)
         page.wait_for_selector("input[type='password']", timeout=30000)
@@ -247,45 +344,87 @@ def auto_login_renew_session(page):
     page.wait_for_selector("input[type='password']", timeout=30000)
     time.sleep(2.5)
 
-    for attempt in range(1, 16):
-        print(f"--- Session Renew Attempt #{attempt} ---", flush=True)
-        email_box = page.locator("input[type='email'], input[placeholder*='email' i], input[name*='email' i], input[type='text']").first
-        pass_box = page.locator("input[type='password']").first
+    login_state = {"done": False, "status": 0, "msg": ""}
 
-        email_box.fill(EMAIL)
-        pass_box.fill(PASSWORD)
-        time.sleep(0.4)
-
-        captcha_code, method = read_captcha_code(page, attempt)
-        print(f"Captcha Read ({method}): '{captcha_code}'", flush=True)
-
-        if len(captcha_code) < 4:
-            print("Captcha clear nahi mila, refresh kar raha hu...", flush=True)
-            refresh_captcha(page)
-            continue
-
-        captcha_input = page.locator("input[placeholder*='CODE' i], input[placeholder*='CAPTCHA' i]").first
-        if captcha_input.count() > 0:
-            captcha_input.fill(captcha_code)
-        time.sleep(0.5)
-
-        page.evaluate("""() => {
-            const btn = document.querySelector("button[type='submit']");
-            if (btn) btn.removeAttribute('disabled');
-        }""")
-        login_btn = page.locator("button:has-text('LOGIN TO DASHBOARD'), button[type='submit']").first
+    def on_response(resp):
         try:
-            login_btn.click(timeout=5000)
+            if resp.request.method == "POST" and ("login" in resp.url.lower() or "auth" in resp.url.lower()):
+                body = ""
+                try:
+                    body = resp.text()[:220].replace("\n", " ")
+                except Exception:
+                    pass
+                login_state["done"] = True
+                login_state["status"] = resp.status
+                login_state["msg"] = body
         except Exception:
             pass
 
-        try:
-            page.get_by_text("Interview Management").first.wait_for(state="visible", timeout=10000)
-            print("SUCCESS: Naya Session Token ban gaya aur Dashboard khul gaya!", flush=True)
-            return True
-        except Exception:
+    page.on("response", on_response)
+    try:
+        for attempt in range(1, 26):
+            print(f"--- Session Renew Attempt #{attempt} ---", flush=True)
+            email_box = page.locator("input[type='email'], input[placeholder*='email' i], input[name*='email' i], input[type='text']").first
+            pass_box = page.locator("input[type='password']").first
+
+            email_box.fill(EMAIL)
+            pass_box.fill(PASSWORD)
+            time.sleep(0.3)
+
+            captcha_code, method, cands = read_captcha_code(page)
+            cand_summary = ", ".join(f"{c[2]}={c[0]}" for c in cands[:4])
+            print(f"Captcha Read ({method}): '{captcha_code}' | [{cand_summary}]", flush=True)
+
+            if len(captcha_code) != 6:
+                print("6-char exact captcha nahi mila, refresh kar raha hu...", flush=True)
+                refresh_captcha(page)
+                continue
+
+            captcha_input = page.locator("input[placeholder*='CODE' i], input[placeholder*='CAPTCHA' i]").first
+            if captcha_input.count() > 0:
+                captcha_input.fill(captcha_code)
+            time.sleep(0.3)
+
+            login_state["done"] = False
+            login_state["status"] = 0
+            login_state["msg"] = ""
+
+            page.evaluate("""() => {
+                const btn = document.querySelector("button[type='submit']");
+                if (btn) btn.removeAttribute('disabled');
+            }""")
+            login_btn = page.locator("button:has-text('LOGIN TO DASHBOARD'), button[type='submit']").first
+            try:
+                login_btn.click(timeout=5000)
+            except Exception:
+                pass
+
+            deadline = time.time() + 10
+            logged_in = False
+            while time.time() < deadline:
+                if page.get_by_text("Interview Management").first.is_visible():
+                    logged_in = True
+                    break
+                if login_state["done"] and login_state["status"] >= 400:
+                    print(f"Portal Response (HTTP {login_state['status']}): {login_state['msg']}", flush=True)
+                    low_msg = login_state["msg"].lower()
+                    if "password" in low_msg or "credential" in low_msg or "not found" in low_msg:
+                        print("ERROR: AICTE_EMAIL ya AICTE_PASSWORD galat hai!", flush=True)
+                        return False
+                    break
+                time.sleep(0.4)
+
+            if logged_in:
+                print("SUCCESS: Naya Session Token ban gaya aur Dashboard khul gaya!", flush=True)
+                return True
+
             print("Captcha refresh kar raha hu...", flush=True)
             refresh_captcha(page)
+    finally:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
 
     return False
 
