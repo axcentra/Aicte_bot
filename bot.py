@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -5,8 +6,9 @@ import json
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 import pytesseract
 from rapidocr_onnxruntime import RapidOCR
 from playwright.sync_api import sync_playwright
@@ -157,7 +159,7 @@ def tag_captcha_elements(page):
         document.querySelectorAll('[data-bot-captcha-refresh]').forEach(el => el.removeAttribute('data-bot-captcha-refresh'));
 
         const input = document.querySelector("input[placeholder*='code' i], input[placeholder*='captcha' i]");
-        if (!input) return { found: false, svgText: '' };
+        if (!input) return { found: false, svgText: '', imgSrc: '' };
 
         let container = input.parentElement;
         for (let i = 0; i < 5 && container; i++) {
@@ -173,26 +175,43 @@ def tag_captcha_elements(page):
                     buttons[0].setAttribute('data-bot-captcha-refresh', '1');
                 }
                 let svgText = '';
+                let imgSrc = '';
                 if (visual.tagName.toLowerCase() === 'svg') {
                     svgText = Array.from(visual.querySelectorAll('text')).map(t => t.textContent || '').join('');
+                } else if (visual.tagName.toLowerCase() === 'img') {
+                    imgSrc = visual.getAttribute('src') || '';
                 }
-                return { found: true, tag: visual.tagName.toLowerCase(), svgText };
+                return { found: true, tag: visual.tagName.toLowerCase(), svgText, imgSrc };
             }
             container = container.parentElement;
         }
-        return { found: false, svgText: '' };
+        return { found: false, svgText: '', imgSrc: '' };
     }""")
 
 
+def extract_text_from_svg_data_uri(img_src):
+    if not img_src or not img_src.startswith("data:image/svg+xml"):
+        return ""
+    try:
+        header, payload = img_src.split(",", 1)
+        svg_str = base64.b64decode(payload).decode("utf-8", errors="ignore") if ";base64" in header else unquote(payload)
+        parts = re.findall(r"<text[^>]*>(.*?)</text>", svg_str, flags=re.S | re.I)
+        cleaned = re.sub(r"<[^>]+>", "", "".join(parts))
+        return re.sub(r"[^A-Za-z0-9]", "", cleaned)
+    except Exception:
+        return ""
+
+
 def pad_white(pil_img, pad=28):
-    w, h = pil_img.size
+    rgb = pil_img.convert("RGB")
+    w, h = rgb.size
     canvas = Image.new("RGB", (w + pad * 2, h + pad * 2), (255, 255, 255))
-    canvas.paste(pil_img, (pad, pad))
+    canvas.paste(rgb, (pad, pad))
     return canvas
 
 
 def pil_to_bgr(pil_img):
-    return np.ascontiguousarray(np.array(pil_img.convert("RGB"))[:, :, ::-1])
+    return np.ascontiguousarray(np.array(pil_img.convert("RGB"), dtype=np.uint8)[:, :, ::-1])
 
 
 def parse_rapidocr(res):
@@ -200,6 +219,8 @@ def parse_rapidocr(res):
         return "", 0.0
     texts = []
     scores = []
+    if isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], str):
+        res = [res]
     for item in res:
         if isinstance(item, (list, tuple)):
             if len(item) == 2 and isinstance(item[0], str):
@@ -229,18 +250,22 @@ def solve_captcha_image(img_bytes):
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
     gray = 0.299 * r + 0.587 * g + 0.114 * b
 
-    clean_mask = (gray < 95) | ((gray < 135) & ((b - r) < 40))
+    clean_mask = (gray < 105) | ((gray < 145) & ((b - r) < 35))
     dark_mask = gray < 95
 
-    clean_pil = Image.fromarray(np.where(clean_mask[:, :, None], 0, 255).astype(np.uint8))
-    dark_pil = Image.fromarray(np.where(dark_mask[:, :, None], 0, 255).astype(np.uint8))
+    clean_pil = Image.fromarray(np.where(clean_mask, 0, 255).astype(np.uint8), mode="L").convert("RGB")
+    dark_pil = Image.fromarray(np.where(dark_mask, 0, 255).astype(np.uint8), mode="L").convert("RGB")
+    smooth_pil = clean_pil.filter(ImageFilter.MedianFilter(size=3))
+
     pad_clean = pad_white(clean_pil, 28)
+    pad_smooth = pad_white(smooth_pil, 28)
     pad_dark = pad_white(dark_pil, 28)
 
     ocr = get_rapid_ocr()
     candidates = []
 
     for label, img_in, use_det in [
+        ("rapid-smooth-rec", smooth_pil, False),
         ("rapid-clean-rec", clean_pil, False),
         ("rapid-orig-rec", up_orig, False),
         ("rapid-clean-det", pad_clean, True),
@@ -256,6 +281,7 @@ def solve_captcha_image(img_bytes):
 
     tess_wl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     for label, img_in, psm in [
+        ("tess-smooth", pad_smooth, 7),
         ("tess-clean", pad_clean, 7),
         ("tess-dark", pad_dark, 8),
     ]:
@@ -298,6 +324,10 @@ def read_captcha_code(page):
     svg_text = re.sub(r"[^A-Za-z0-9]", "", info.get("svgText", ""))
     if 5 <= len(svg_text) <= 7:
         return svg_text, "svg-text", []
+
+    uri_text = extract_text_from_svg_data_uri(info.get("imgSrc", ""))
+    if 5 <= len(uri_text) <= 7:
+        return uri_text, "svg-uri", []
 
     if info.get("found"):
         try:
